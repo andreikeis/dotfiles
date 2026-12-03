@@ -2,7 +2,7 @@
 # Bring this machine in line with the repo: pull, re-link dotfiles, and update
 # the nix profile from flake.nix when the package set changed since last sync.
 #
-#   sync.sh          full sync (pull + link + nix if changed)
+#   sync.sh          full sync (pull + submodules + link + nix if changed)
 #   sync.sh --quick  same, but a failed/slow pull is just a warning - used on
 #                    connect to a dev box, where it must never block the login
 #
@@ -21,6 +21,10 @@ fail() { warn "$*"; [ $QUICK = 1 ] && exit 0; exit 1; }
 if [ -z "$(git -C "$DIR" status --porcelain --untracked-files=no)" ]; then
   if command -v timeout >/dev/null; then t="timeout 10"; else t=""; fi
   $t git -C "$DIR" pull --ff-only -q 2>/dev/null || warn "git pull failed/timed out - using local copy"
+  # Vim plugins are submodules. Only done on a clean tree, so an uncommitted
+  # plugin bump isn't reset. No network needed once at the pinned commits.
+  $t git -C "$DIR" submodule --quiet update --init --recursive 2>/dev/null \
+    || warn "submodule update failed/timed out - vim plugins may be missing"
 else
   warn "local changes in $DIR - skipping pull"
 fi
