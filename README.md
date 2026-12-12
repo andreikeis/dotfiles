@@ -15,3 +15,9 @@ tool set (common + per-OS lists); `flake.lock` pins nixpkgs so both machines get
     nix flake update       # bump package versions (commit the new flake.lock)
 
 On dev boxes `sync.sh --quick` runs automatically on connect (see zshrc), before attaching to tmux.
+
+Dev boxes that stop and come back:
+
+    bin/tmux-keep          # saves tmux and its Claude Code sessions; restored on connect after a reboot
+    bin/idle-stop          # what is keeping this box up
+    bin/idle-stop enable   # power off after 75 minutes without use (off by default)

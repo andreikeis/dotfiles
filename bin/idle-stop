@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Power a dev box off when nobody is using it. tmux-keep brings it back.
+
+  idle-stop            what is keeping the box up now, if anything
+  idle-stop enable     check every 5 minutes, and power off when nothing is
+  idle-stop disable    stop checking
+
+To keep the box up regardless: touch ~/.keep-awake (and remove it afterwards).
+
+A box counts as in use while any of these holds:
+  - a key was pressed in any terminal in the last 75 minutes
+  - a Claude Code session is working, or went quiet in the last 75 minutes
+  - a tmux pane runs something other than a shell or Claude (an editor, ssh, a build)
+  - the 15-minute load average is over 0.3 (an idle box is at 0.0)
+  - it booted in the last 75 minutes
+75 minutes, because a Claude /loop may sleep for up to an hour between turns.
+
+EC2 treats a power-off from inside as a stop, unless the instance was made with
+shutdown behaviour "terminate": check that before enabling this on a new kind of box.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+QUIET = 75 * 60
+# A background command someone forgot also makes a session "work": stop believing it after this.
+FORGOTTEN = 12 * 3600
+LOAD = 0.3
+SHELLS = {"zsh", "bash", "sh", "claude"}
+TMUX_KEEP = Path(__file__).resolve().parent / "tmux-keep"
+
+
+def minutes(seconds):
+    return f"{int(seconds // 60)} min"
+
+
+def claude_sessions():
+    """Yield (name, status, seconds in that status) for each running session.
+
+    ~/.claude/sessions is Claude Code's own and not documented. A status this does
+    not know counts as working, so a change of format keeps the box up.
+    """
+    for path in (Path.home() / ".claude/sessions").glob("*.json"):
+        try:
+            s = json.loads(path.read_text())
+            if Path(f"/proc/{s['pid']}/comm").read_text().strip() != "claude":
+                continue
+        except FileNotFoundError:
+            continue  # left over from a process that is gone
+        yield s.get("name", path.stem), s.get("status"), time.time() - s.get("statusUpdatedAt", 0) / 1000
+
+
+def reasons():
+    if (Path.home() / ".keep-awake").exists():
+        yield "~/.keep-awake exists"
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    if uptime < QUIET:
+        yield f"booted {minutes(uptime)} ago"
+    # A terminal is read when a key is pressed, so its access time is the last key.
+    typed = min((time.time() - t.stat().st_atime for t in Path("/dev/pts").glob("[0-9]*")), default=QUIET)
+    if typed < QUIET:
+        yield f"last key pressed {minutes(typed)} ago"
+    for name, status, since in claude_sessions():
+        if status in ("idle", "waiting"):  # waiting: for an answer from the user
+            if since < QUIET:
+                yield f"Claude session '{name}' went quiet {minutes(since)} ago"
+        elif since < FORGOTTEN:
+            yield f"Claude session '{name}' is working ({status}, {minutes(since)})"
+    panes = subprocess.run(
+        ["tmux", "list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index} #{pane_current_command}"],
+        capture_output=True, text=True).stdout
+    for pane, command in (line.split(" ", 1) for line in panes.splitlines()):
+        if command not in SHELLS:
+            yield f"pane {pane} runs {command}"
+    load = os.getloadavg()[2]
+    if load > LOAD:
+        yield f"15-minute load average is {load:.2f}"
+
+
+def check():
+    """What the timer runs."""
+    found = list(reasons())
+    print("in use: " + "; ".join(found) if found else "idle: powering off")
+    if not found:
+        subprocess.run([TMUX_KEEP, "save"], check=True)
+        subprocess.run(["sudo", "-n", "systemctl", "poweroff"], check=True)
+
+
+def enable():
+    units = Path.home() / ".config/systemd/user"
+    units.mkdir(parents=True, exist_ok=True)
+    for unit in (Path(__file__).resolve().parent.parent / "systemd").glob("idle-stop.*"):
+        (units / unit.name).unlink(missing_ok=True)
+        (units / unit.name).symlink_to(unit)
+    # Without lingering, the user's timers end with their last login.
+    subprocess.run(["sudo", "-n", "loginctl", "enable-linger", str(os.getuid())], check=True)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "idle-stop.timer"], check=True)
+
+
+def disable():
+    subprocess.run(["systemctl", "--user", "disable", "--now", "idle-stop.timer"], check=True)
+
+
+if __name__ == "__main__":
+    commands = {"check": check, "enable": enable, "disable": disable}
+    if len(sys.argv) == 1:
+        print("\n".join(reasons()) or "nothing: the box would power off")
+    elif len(sys.argv) == 2 and sys.argv[1] in commands:
+        commands[sys.argv[1]]()
+    else:
+        sys.exit(__doc__)

@@ -1,0 +1,7 @@
+[Unit]
+Description=Power the box off if nobody is using it
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/dotfiles/bin/idle-stop check
