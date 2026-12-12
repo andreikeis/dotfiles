@@ -80,3 +80,9 @@ if [ "$(uname)" == "Darwin" ] && [ -d ~/.nix-profile/share/fonts ]; then
     cp -L "$font" "$dst" && chmod u+w "$dst"
   done
 fi
+
+# Dev boxes (EC2): save tmux and its Claude Code sessions every minute, so that a
+# stopped box comes back as it was. zshrc restores them on connect.
+if grep -qs "Amazon EC2" /sys/devices/virtual/dmi/id/sys_vendor; then
+  "$DIR/bin/tmux-keep" setup || echo "install.sh: tmux-keep setup failed" >&2
+fi

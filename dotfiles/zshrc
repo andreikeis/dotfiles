@@ -58,5 +58,7 @@ export no_proxy="$NO_PROXY"
 if [[ -n $DEVBOX_LABEL && -o interactive && -t 0 && -t 1 && -z $TMUX && -z $CLAUDECODE && -z $NO_AUTO_TMUX ]]; then
   [[ -x ~/dotfiles/sync.sh ]] && ~/dotfiles/sync.sh --quick
   rehash
+  # After a reboot: the windows, and the Claude sessions in them, as they were.
+  ~/dotfiles/bin/tmux-keep restore
   command -v tmux >/dev/null 2>&1 && tmux new -A -s main && exit
 fi

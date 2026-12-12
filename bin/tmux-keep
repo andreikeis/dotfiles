@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Keep tmux, and the Claude Code session in each pane, across a reboot.
+
+  tmux-keep hook      Claude Code's SessionStart hook: tag this pane with its session id
+  tmux-keep save      write the tmux layout to disk (a systemd timer, every minute)
+  tmux-keep restore   rebuild the last saved layout, if no tmux server is running
+  tmux-keep setup     add the hook to ~/.claude/settings.json and start the timer
+
+A Claude session is its transcript on disk, so a pane needs only the session id:
+`claude --resume <id>` brings back the conversation, its model and its permission
+mode. What else ran in a pane is not restarted: the pane comes back as a shell in
+the same directory.
+"""
+import fcntl
+import json
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tmux-keep"
+SAVED = STATE / "layout.json"
+KEEP_COPIES = 10
+
+FIELDS = [
+    "session_name", "window_index", "window_name", "automatic-rename", "window_active",
+    "window_width", "window_height", "window_layout",
+    "pane_active", "pane_current_path", "@claude_session", "@claude_pid", "@claude_transcript",
+]
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, check=True).stdout.rstrip("\n")
+
+
+def server_running():
+    return subprocess.run(["tmux", "list-sessions"], capture_output=True).returncode == 0
+
+
+# --- hook ---
+
+def is_claude(pid):
+    try:
+        return Path(f"/proc/{pid}/comm").read_text().strip() == "claude"
+    except OSError:
+        return False
+
+
+def pane_claude(pane_pid):
+    """The pid of the Claude a person is using in this pane, or None.
+
+    A `claude -p` run by a script, or by Claude itself, inherits TMUX_PANE and
+    fires this hook too. It must not take the pane over, so: exactly one claude
+    between this process and the pane's shell, and not a headless one.
+    """
+    found, pid = [], os.getpid()
+    while pid > 1:
+        if is_claude(pid):
+            found.append(pid)
+        if pid == pane_pid:
+            break
+        pid = int(Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[1])
+    else:
+        return None  # not under this pane
+    if len(found) != 1:
+        return None
+    argv = Path(f"/proc/{found[0]}/cmdline").read_text().split("\0")
+    return None if {"-p", "--print"} & set(argv) else found[0]
+
+
+def hook():
+    event = json.load(sys.stdin)
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return
+    pid = pane_claude(int(tmux("display-message", "-p", "-t", pane, "#{pane_pid}")))
+    if pid:
+        for name, value in [("session", event["session_id"]), ("pid", pid),
+                            ("transcript", event.get("transcript_path", ""))]:
+            tmux("set-option", "-p", "-t", pane, f"@claude_{name}", str(value))
+
+
+# --- save ---
+
+def shutting_down():
+    out = subprocess.run(["systemctl", "is-system-running"], capture_output=True, text=True).stdout
+    return out.strip() == "stopping"
+
+
+def save():
+    # During a shutdown panes die one by one; what is left is not worth saving.
+    if shutting_down() or not server_running():
+        return
+    windows = {}
+    for line in tmux("list-panes", "-a", "-F", "\t".join(f"#{{{f}}}" for f in FIELDS)).splitlines():
+        p = dict(zip(FIELDS, line.split("\t")))
+        w = windows.setdefault((p["session_name"], p["window_index"]), {
+            "session": p["session_name"], "index": p["window_index"], "active": p["window_active"] == "1",
+            # tmux names windows by itself until someone names them; keep only a given name
+            "name": p["window_name"] if p["automatic-rename"] == "0" else None,
+            "size": [p["window_width"], p["window_height"]], "layout": p["window_layout"], "panes": [],
+        })
+        # The tag outlives the Claude that set it, so check that one still runs.
+        live = p["@claude_pid"] and is_claude(p["@claude_pid"])
+        w["panes"].append({
+            "cwd": p["pane_current_path"], "active": p["pane_active"] == "1",
+            "claude": p["@claude_session"] if live else None,
+            "transcript": p["@claude_transcript"] if live else None,
+        })
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = SAVED.with_suffix(".tmp")
+    tmp.write_text(json.dumps(list(windows.values()), indent=1))
+    tmp.replace(SAVED)
+
+
+# --- restore ---
+
+def pane_command(pane, resumed):
+    """What to type into a restored pane, or None for a plain shell."""
+    sid = pane["claude"]
+    if not sid:
+        return None
+    if not Path(pane["transcript"] or "").is_file():
+        return "claude"  # nothing was ever said in it, so there is nothing to resume
+    if sid in resumed:
+        return None  # two Claudes on one session silently lose each other's turns
+    resumed.add(sid)
+    return f"claude --resume {shlex.quote(sid)}"
+
+
+def restore_window(w, sessions, resumed):
+    cwds = [p["cwd"] if Path(p["cwd"]).is_dir() else str(Path.home()) for p in w["panes"]]
+    at = f"{w['session']}:{w['index']}"
+    out = ["-P", "-F", "#{window_id} #{pane_id}", "-c", cwds[0]]
+    if w["session"] in sessions:
+        ids = tmux("new-window", "-d", "-t", f"={at}", *out)
+    else:
+        width, height = w["size"]
+        ids = tmux("new-session", "-d", "-s", w["session"], "-x", width, "-y", height, *out)
+        sessions.add(w["session"])
+    window, first = ids.split()
+    if w["index"] != tmux("display-message", "-p", "-t", window, "#{window_index}"):
+        tmux("move-window", "-d", "-s", window, "-t", f"={at}")
+    panes = [first]
+    for cwd in cwds[1:]:
+        panes.append(tmux("split-window", "-d", "-t", panes[-1], "-c", cwd, "-P", "-F", "#{pane_id}"))
+        tmux("select-layout", "-t", window, "tiled")  # or a later split finds no room
+    tmux("select-layout", "-t", window, w["layout"])
+    if w["name"] is not None:
+        tmux("rename-window", "-t", window, w["name"])
+    for pane, p in zip(panes, w["panes"]):
+        if p["active"]:
+            tmux("select-pane", "-t", pane)
+        if command := pane_command(p, resumed):
+            # Typed into the pane's shell, so leaving Claude leaves a shell.
+            tmux("send-keys", "-t", pane, command, "Enter")
+    return window
+
+
+def restore():
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / "lock", "w") as lock:  # two connections at once restore once
+        # tmux must not inherit the lock: Python opens files close-on-exec.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if server_running() or not SAVED.exists():
+            return
+        text = SAVED.read_text()
+        # The next save overwrites the layout, even if this restore goes wrong.
+        (STATE / f"restored-{time.strftime('%Y%m%dT%H%M%S')}.json").write_text(text)
+        for old in sorted(STATE.glob("restored-*.json"))[:-KEEP_COPIES]:
+            old.unlink()
+        sessions, resumed, active = set(), set(), []
+        for w in json.loads(text):
+            try:
+                window = restore_window(w, sessions, resumed)
+                if w["active"]:
+                    active.append(window)
+            except subprocess.CalledProcessError as e:
+                print(f"tmux-keep: window {w['session']}:{w['index']}: {e.stderr.strip()}", file=sys.stderr)
+        for window in active:
+            tmux("select-window", "-t", window)
+
+
+# --- setup ---
+
+def setup():
+    path = Path.home() / ".claude/settings.json"
+    settings = json.loads(path.read_text()) if path.exists() else {}
+    command = "~/dotfiles/bin/tmux-keep hook"
+    groups = settings.setdefault("hooks", {}).setdefault("SessionStart", [])
+    if not any(h.get("command") == command for g in groups for h in g.get("hooks", [])):
+        groups.append({"hooks": [{"type": "command", "command": command, "timeout": 10}]})
+        path.parent.mkdir(exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n")
+        tmp.replace(path)
+    units = Path.home() / ".config/systemd/user"
+    units.mkdir(parents=True, exist_ok=True)
+    for unit in (Path(__file__).resolve().parent.parent / "systemd").glob("tmux-keep.*"):
+        link = units / unit.name
+        if not (link.is_symlink() and link.resolve() == unit):
+            link.unlink(missing_ok=True)
+            link.symlink_to(unit)
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", "--now", "--quiet", "tmux-keep.timer"], check=True)
+
+
+if __name__ == "__main__":
+    commands = {"hook": hook, "save": save, "restore": restore, "setup": setup}
+    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+        sys.exit(__doc__)
+    commands[sys.argv[1]]()
